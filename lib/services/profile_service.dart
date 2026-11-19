@@ -81,6 +81,14 @@ class ProfileService {
     }
   }
 
+  /// Removes a pending OTP when delivery fails.
+  Future<void> clearPhoneOtp({required String uid}) async {
+    await _usersCollection.doc(uid).set({
+      'phoneVerificationCode': FieldValue.delete(),
+      'phoneVerificationUpdatedAt': FieldValue.delete(),
+    }, SetOptions(merge: true));
+  }
+
   /// Verifies the OTP stored in the user document
   Future<bool> verifyPhoneOtp({
     required String uid,

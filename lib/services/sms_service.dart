@@ -1,44 +1,61 @@
 import 'dart:math';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
 
 class SmsService {
-  /// Sends an OTP message via the Telcomw SMS API.
-  /// Formats multipart request as specified:
-  /// api_key, password, text, numbers, from
+  /// Sends an OTP using TelcoMW's JSON API.
   Future<bool> sendOtp({
     required String phoneNumber,
     required String code,
   }) async {
     try {
+      if (AppConfig.telcomApiKey.isEmpty || AppConfig.telcomApiPassword.isEmpty) {
+        debugPrint('SmsService: TelcoMW credentials are not configured.');
+        return false;
+      }
+
       final formattedNumber = _normalizePhoneNumber(phoneNumber);
       final message = 'Your Snellum verification code is: $code';
 
-      debugPrint('SmsService: Sending OTP to $formattedNumber via Telcomw');
+      debugPrint('SmsService: Sending OTP via TelcoMW');
 
-      final uri = Uri.parse(AppConfig.telcomApiUrl);
-      final request = http.MultipartRequest('POST', uri);
+      final response = await http
+          .post(
+            Uri.parse(AppConfig.telcomApiUrl),
+            headers: {
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+              'api_key': AppConfig.telcomApiKey,
+              'password': AppConfig.telcomApiPassword,
+              'from': AppConfig.telcomSenderId,
+            },
+            body: jsonEncode([
+              {'message': message, 'phone': formattedNumber},
+            ]),
+          )
+          .timeout(const Duration(seconds: 20));
 
-      request.fields.addAll({
-        'api_key': AppConfig.telcomApiKey,
-        'password': AppConfig.telcomApiPassword,
-        'text': message,
-        'numbers': formattedNumber,
-        'from': AppConfig.telcomSenderId,
-      });
+      debugPrint('SmsService response [${response.statusCode}]: ${response.body}');
+      if (response.statusCode < 200 || response.statusCode >= 300) return false;
 
-      final streamedResponse = await request.send();
-      final responseBody = await streamedResponse.stream.bytesToString();
-
-      debugPrint('SmsService response [${streamedResponse.statusCode}]: $responseBody');
-
-      if (streamedResponse.statusCode == 200) {
-        return true;
-      } else {
-        debugPrint('SmsService failed with reason: ${streamedResponse.reasonPhrase}');
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic> ||
+          decoded['type']?.toString().toLowerCase() != 'success') {
         return false;
       }
+
+      final feedback = decoded['feedback'];
+      if (feedback is List && feedback.isNotEmpty) {
+        final first = feedback.first;
+        if (first is Map) {
+          final code = int.tryParse(first['code']?.toString() ?? '');
+          final status = int.tryParse(first['status']?.toString() ?? '');
+          return code == 200 && status != 0;
+        }
+      }
+      return decoded['code']?.toString() == '200';
     } catch (e) {
       debugPrint('SmsService exception: $e');
       return false;
@@ -51,14 +68,12 @@ class SmsService {
     return (100000 + random.nextInt(900000)).toString();
   }
 
-  /// Normalizes phone number for Telcomw (e.g. 0884113450 or 0990944406).
-  /// If provided in international format +265990944406, strips +265 and prepends 0.
+  /// TelcoMW expects Malawi numbers in international format (265XXXXXXXXX).
   String _normalizePhoneNumber(String phone) {
     String cleaned = phone.replaceAll(RegExp(r'[\s\-()]'), '');
-    if (cleaned.startsWith('+265')) {
-      cleaned = '0${cleaned.substring(4)}';
-    } else if (cleaned.startsWith('265')) {
-      cleaned = '0${cleaned.substring(3)}';
+    if (cleaned.startsWith('+')) cleaned = cleaned.substring(1);
+    if (cleaned.startsWith('0')) {
+      cleaned = '265${cleaned.substring(1)}';
     }
     return cleaned;
   }

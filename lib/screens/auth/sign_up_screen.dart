@@ -11,7 +11,7 @@ import 'package:provider/provider.dart';
 import '../../providers/language_provider.dart';
 import '../../config/app_config.dart';
 
-import 'verify_email_screen.dart';
+import '../landing_screen.dart';
 
 class SignUpScreen extends StatefulWidget {
   const SignUpScreen({super.key});
@@ -103,28 +103,24 @@ class _SignUpScreenState extends State<SignUpScreen> {
     setState(() => _isLoading = true);
 
     try {
-      if (!mounted) return;
+      final credential = await _authService.signUpWithEmail(
+        email,
+        password,
+        name,
+        _phoneNumber,
+      );
+      if (credential?.user == null || !mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
+        const SnackBar(
           behavior: SnackBarBehavior.floating,
-          backgroundColor: const Color(0xFF111827),
-          content: Text('Verification code sent to $email. Check your inbox.'),
+          backgroundColor: Color(0xFF111827),
+          content: Text('Account created successfully.'),
         ),
       );
-
-      // Navigate to dedicated VerifyEmailScreen
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => VerifyEmailScreen(
-            email: email,
-            password: password,
-            name: name,
-            phoneNumber: _phoneNumber,
-            isSignUpFlow: true,
-          ),
-        ),
+      Navigator.of(context).pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => const LandingScreen()),
+        (_) => false,
       );
     } catch (e) {
       if (mounted) {

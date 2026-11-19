@@ -36,7 +36,8 @@ class AppConfig {
   // ---------------------------------------------------------------------------
 
   /// Telcomw SMS API endpoint
-  static const String telcomApiUrl = 'https://telcomw.com/api-v2/send';
+  static const String telcomApiUrl =
+      'https://telcomw.com/api-v2/extended/send';
 
   /// Telcomw API Key
   static const String telcomApiKey = String.fromEnvironment(

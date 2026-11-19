@@ -95,16 +95,26 @@ class _PhoneAuthScreenState extends State<PhoneAuthScreen> {
         code: otpCode,
       );
 
-      // 4. Send code via Telcomw SMS API
+      // 4. Send code via TelcoMW SMS API
       final sent = await _smsService.sendOtp(
         phoneNumber: _completePhoneNumber,
         code: otpCode,
       );
 
       if (!sent) {
-        debugPrint('Warning: Telcomw SMS API request failed or credentials missing.');
+        await _profileService.clearPhoneOtp(uid: _matchedUid!);
+        if (!mounted) return;
+        setState(() => _isLoading = false);
+        scaffoldMessenger.showSnackBar(
+          const SnackBar(
+            content: Text('Could not send the verification code. Check your connection and try again.'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+        return;
       }
 
+      if (!mounted) return;
       setState(() {
         _isOtpSent = true;
         _isLoading = false;
