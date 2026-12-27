@@ -5,10 +5,12 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:provider/provider.dart';
 import '../models/user_profile_model.dart';
 import '../services/profile_service.dart';
+import '../widgets/username_availability_indicator.dart';
 import '../providers/language_provider.dart';
 import 'landing_screen.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
+import 'dart:async';
 import 'dart:convert';
 import '../config/app_config.dart';
 
@@ -34,6 +36,9 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   late PageController _pageController;
   int _currentPage = 0;
   String? _originalUsername;
+  Timer? _usernameDebounce;
+  int _usernameCheckId = 0;
+  UsernameCheckStatus _usernameStatus = UsernameCheckStatus.idle;
 
   @override
   void initState() {
@@ -43,8 +48,49 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
     _loadProfile();
   }
 
+  void _onUsernameChanged(String value) {
+    _profile.firstName = value;
+    _usernameDebounce?.cancel();
+
+    final trimmed = value.trim();
+    final normalized = ProfileService.normalizeUsername(trimmed);
+    final originalNormalized = ProfileService.normalizeUsername(
+      _originalUsername ?? '',
+    );
+
+    if (normalized.isEmpty || normalized == originalNormalized) {
+      if (_usernameStatus != UsernameCheckStatus.idle) {
+        setState(() => _usernameStatus = UsernameCheckStatus.idle);
+      }
+      return;
+    }
+
+    setState(() => _usernameStatus = UsernameCheckStatus.checking);
+    final checkId = ++_usernameCheckId;
+    final currentUid = FirebaseAuth.instance.currentUser?.uid;
+
+    _usernameDebounce = Timer(const Duration(milliseconds: 450), () async {
+      try {
+        final available = await _profileService.isUsernameAvailable(
+          trimmed,
+          excludeUid: currentUid,
+        );
+        if (!mounted || checkId != _usernameCheckId) return;
+        setState(() {
+          _usernameStatus = available
+              ? UsernameCheckStatus.available
+              : UsernameCheckStatus.taken;
+        });
+      } catch (_) {
+        if (!mounted || checkId != _usernameCheckId) return;
+        setState(() => _usernameStatus = UsernameCheckStatus.error);
+      }
+    });
+  }
+
   @override
   void dispose() {
+    _usernameDebounce?.cancel();
     _pageController.dispose();
     super.dispose();
   }
@@ -380,8 +426,9 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
         _buildTextField(
           label: languageProvider.getString('username_label'),
           initialValue: _profile.firstName,
-          onChanged: (val) => _profile.firstName = val,
+          onChanged: _onUsernameChanged,
         ),
+        UsernameAvailabilityIndicator(status: _usernameStatus),
         _buildDatePicker(
           label: languageProvider.getString('dob_label'),
           value: _profile.dob,

@@ -38,13 +38,18 @@ class ProfileService {
 
     try {
       // 1. Check the dedicated usernames index (case-insensitive)
-      final usernameDoc = await _usernamesCollection.doc(normalized).get();
-      if (usernameDoc.exists) {
-        final data = usernameDoc.data() as Map<String, dynamic>?;
-        final ownerUid = data?['uid']?.toString();
-        if (ownerUid != null && ownerUid != excludeUid) {
-          return false;
+      try {
+        final usernameDoc = await _usernamesCollection.doc(normalized).get();
+        if (usernameDoc.exists) {
+          final data = usernameDoc.data() as Map<String, dynamic>?;
+          final ownerUid = data?['uid']?.toString();
+          if (ownerUid != null && ownerUid != excludeUid) {
+            debugPrint('Username "$trimmed" taken (usernames index)');
+            return false;
+          }
         }
+      } catch (e) {
+        debugPrint('Username index lookup skipped: $e');
       }
 
       // 2. Check users with normalized field (catches legacy/unsynced records)
@@ -53,18 +58,40 @@ class ProfileService {
           .limit(2)
           .get();
       for (final doc in normalizedQuery.docs) {
-        if (doc.id != excludeUid) return false;
+        if (doc.id != excludeUid) {
+          debugPrint('Username "$trimmed" taken (firstNameNormalized)');
+          return false;
+        }
       }
 
-      // 3. Fallback exact-match check for legacy users without firstNameNormalized
+      // 3. Fallback check for legacy users without firstNameNormalized across common casings
+      final titleCase = trimmed
+          .split(RegExp(r'\s+'))
+          .where((part) => part.isNotEmpty)
+          .map(
+            (part) =>
+                part[0].toUpperCase() + part.substring(1).toLowerCase(),
+          )
+          .join(' ');
+      final variants = <String>{
+        trimmed,
+        normalized,
+        trimmed.toUpperCase(),
+        titleCase,
+      }.toList();
+
       final exactQuery = await _usersCollection
-          .where('firstName', isEqualTo: trimmed)
-          .limit(2)
+          .where('firstName', whereIn: variants)
+          .limit(5)
           .get();
       for (final doc in exactQuery.docs) {
-        if (doc.id != excludeUid) return false;
+        if (doc.id != excludeUid) {
+          debugPrint('Username "$trimmed" taken (legacy firstName)');
+          return false;
+        }
       }
 
+      debugPrint('Username "$trimmed" is available');
       return true;
     } catch (e) {
       debugPrint('Error checking username availability: $e');

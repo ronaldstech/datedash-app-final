@@ -185,8 +185,8 @@ class _ChatScreenState extends State<ChatScreen> {
     // Premium membership users have unlimited messages (0 sparks)
     if (user.isPremium) return true;
 
-    // Non-membership users are charged 10 sparks per message
-    if (user.credits >= 10) {
+    // Non-membership users are charged 10 sparks per message (works offline via queued deduction)
+    if (profileProvider.effectiveCredits >= 10) {
       try {
         await profileProvider.useCredits(10);
         return true;

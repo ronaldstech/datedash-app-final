@@ -21,6 +21,8 @@ class ChatMessage {
   final String? replyToSenderName;
   final bool isSuperRequest;
   final Map<String, String> reactions; // userId -> emoji
+  final String syncStatus; // 'synced', 'pending', 'failed'
+  final String? receiverId;
 
   ChatMessage({
     required this.id,
@@ -41,6 +43,8 @@ class ChatMessage {
     this.replyToSenderName,
     this.isSuperRequest = false,
     this.reactions = const {},
+    this.syncStatus = 'synced',
+    this.receiverId,
   });
 
   factory ChatMessage.fromDoc(DocumentSnapshot doc) {
@@ -70,6 +74,7 @@ class ChatMessage {
       isSuperRequest: isSuper,
       reactions:
           Map<String, String>.from(data['reactions'] ?? const {}),
+      syncStatus: doc.metadata.hasPendingWrites ? 'pending' : 'synced',
     );
   }
 

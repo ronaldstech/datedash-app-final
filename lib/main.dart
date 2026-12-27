@@ -14,6 +14,7 @@ import 'theme/app_theme.dart';
 import 'theme/theme_provider.dart';
 import 'providers/profile_provider.dart';
 import 'services/chat_service.dart';
+import 'services/connectivity_service.dart';
 import 'widgets/call_listener_wrapper.dart';
 import 'providers/language_provider.dart';
 import 'widgets/match_notification_wrapper.dart';
@@ -68,6 +69,7 @@ class _SnellumAppState extends State<SnellumApp> with WidgetsBindingObserver {
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   final Set<String> _gateCodeSentEmails = <String>{};
   Timer? _heartbeatTimer;
+  StreamSubscription<bool>? _connectivitySubscription;
 
   @override
   void initState() {
@@ -75,10 +77,20 @@ class _SnellumAppState extends State<SnellumApp> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _setUserOnline(true);
     _startHeartbeat();
+    _chatService.syncPendingMessages();
+    _connectivitySubscription = ConnectivityService().isOnline.listen((isOnline) {
+      if (isOnline) {
+        _chatService.syncPendingMessages();
+        if (mounted) {
+          context.read<ProfileProvider>().syncPendingCredits();
+        }
+      }
+    });
   }
 
   @override
   void dispose() {
+    _connectivitySubscription?.cancel();
     _stopHeartbeat();
     WidgetsBinding.instance.removeObserver(this);
     _setUserOnline(false);
@@ -90,6 +102,8 @@ class _SnellumAppState extends State<SnellumApp> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       _setUserOnline(true);
       _startHeartbeat();
+      _chatService.syncPendingMessages();
+      context.read<ProfileProvider>().syncPendingCredits();
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive ||
         state == AppLifecycleState.detached) {

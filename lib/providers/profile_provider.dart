@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/user_profile_model.dart';
+import '../services/connectivity_service.dart';
 import '../services/profile_service.dart';
 import '../services/chat_service.dart';
 import '../services/notification_service.dart';
@@ -32,6 +34,35 @@ class ProfileProvider with ChangeNotifier, WidgetsBindingObserver {
   String? _selectedExploreCategory;
   int _exploreSwipesVersion = 0;
   Timer? _expiryTimer;
+  int _pendingCreditsDeduction = 0;
+  bool _isSyncingCredits = false;
+
+  int get pendingCreditsDeduction => _pendingCreditsDeduction;
+
+  /// Available credits accounting for any offline deductions not yet synced.
+  int get effectiveCredits {
+    final base = _userProfile?.credits ?? 0;
+    final remaining = base - _pendingCreditsDeduction;
+    return remaining < 0 ? 0 : remaining;
+  }
+
+  String _pendingCreditsKey(String uid) => 'pending_credits_deduction_$uid';
+
+  Future<void> _loadPendingCredits(String uid) async {
+    final prefs = await SharedPreferences.getInstance();
+    _pendingCreditsDeduction = prefs.getInt(_pendingCreditsKey(uid)) ?? 0;
+    notifyListeners();
+  }
+
+  Future<void> _savePendingCredits(String uid, int amount) async {
+    _pendingCreditsDeduction = amount < 0 ? 0 : amount;
+    final prefs = await SharedPreferences.getInstance();
+    if (_pendingCreditsDeduction == 0) {
+      await prefs.remove(_pendingCreditsKey(uid));
+    } else {
+      await prefs.setInt(_pendingCreditsKey(uid), _pendingCreditsDeduction);
+    }
+  }
 
   // Usage tracking
   DateTime? _sessionStartTime;
@@ -47,6 +78,7 @@ class ProfileProvider with ChangeNotifier, WidgetsBindingObserver {
       _profileSubscription?.cancel();
 
       if (user != null) {
+        _loadPendingCredits(user.uid);
         _profileSubscription = _profileService
             .getUserProfileStream(user.uid)
             .listen((profile) {
@@ -300,16 +332,63 @@ class ProfileProvider with ChangeNotifier, WidgetsBindingObserver {
     }
   }
 
-  /// Deducts sparks from the current user
+  /// Deducts sparks from the current user (offline-first).
+  /// When offline, deductions are queued locally and synced once connectivity restores.
   Future<void> useCredits(int amount) async {
     final uid = _currentUser?.uid;
     if (uid == null) return;
+
+    if (effectiveCredits < amount) {
+      throw Exception('Insufficient Sparks. You need $amount Sparks.');
+    }
+
+    final isOnline = await ConnectivityService().checkConnectivity();
+    if (!isOnline) {
+      await _savePendingCredits(uid, _pendingCreditsDeduction + amount);
+      debugPrint(
+        'Offline: queued $amount spark deduction (pending total: $_pendingCreditsDeduction).',
+      );
+      notifyListeners();
+      return;
+    }
+
     try {
-      await _profileService.deductCredits(uid, amount);
-      // Local state will update via stream
+      await _profileService
+          .deductCredits(uid, amount)
+          .timeout(const Duration(seconds: 8));
+      // Local state will update via Firestore stream
     } catch (e) {
-      debugPrint('ProfileProvider: Error using sparks: $e');
-      rethrow;
+      debugPrint(
+        'ProfileProvider: deductCredits deferred offline ($e); queueing $amount sparks.',
+      );
+      await _savePendingCredits(uid, _pendingCreditsDeduction + amount);
+      notifyListeners();
+    }
+  }
+
+  /// Syncs any locally queued offline spark deductions to Firestore.
+  Future<void> syncPendingCredits() async {
+    final uid = _currentUser?.uid;
+    if (uid == null || _pendingCreditsDeduction <= 0 || _isSyncingCredits) {
+      return;
+    }
+
+    final isOnline = await ConnectivityService().checkConnectivity();
+    if (!isOnline) return;
+
+    _isSyncingCredits = true;
+    final amountToSync = _pendingCreditsDeduction;
+    try {
+      await _profileService
+          .deductCredits(uid, amountToSync)
+          .timeout(const Duration(seconds: 15));
+      await _savePendingCredits(uid, _pendingCreditsDeduction - amountToSync);
+      debugPrint('ProfileProvider: Synced $amountToSync pending sparks.');
+      notifyListeners();
+    } catch (e) {
+      debugPrint('ProfileProvider: Failed to sync pending sparks: $e');
+    } finally {
+      _isSyncingCredits = false;
     }
   }
 

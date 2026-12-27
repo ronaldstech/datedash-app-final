@@ -916,9 +916,23 @@ class MessageBubble extends StatelessWidget {
                 ),
                 if (isMe) ...[
                   const SizedBox(width: 6),
-                  const Padding(
-                    padding: EdgeInsets.only(bottom: 2),
-                    child: Icon(Icons.done, color: Colors.grey, size: 14),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 2),
+                    child: Icon(
+                      message.syncStatus == 'pending'
+                          ? Icons.access_time
+                          : message.syncStatus == 'failed'
+                              ? Icons.error_outline
+                              : message.isRead
+                                  ? Icons.done_all
+                                  : Icons.done,
+                      color: message.syncStatus == 'failed'
+                          ? Colors.redAccent
+                          : message.isRead
+                              ? Colors.blueAccent
+                              : Colors.grey,
+                      size: 14,
+                    ),
                   ),
                 ],
               ],

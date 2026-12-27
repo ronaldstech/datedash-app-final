@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ui';
 import 'package:flutter/material.dart';
@@ -14,6 +15,7 @@ import '../screens/landing_screen.dart';
 import '../screens/auth/sign_in_screen.dart';
 import '../services/auth_service.dart';
 import '../services/profile_service.dart';
+import '../widgets/username_availability_indicator.dart';
 import '../config/app_config.dart';
 
 class IncompleteProfileWizard extends StatefulWidget {
@@ -39,6 +41,10 @@ class _IncompleteProfileWizardState extends State<IncompleteProfileWizard> {
   late TextEditingController _firstNameController;
   late TextEditingController _bioController;
   String? _originalUsername;
+  Timer? _usernameDebounce;
+  int _usernameCheckId = 0;
+  UsernameCheckStatus _usernameStatus = UsernameCheckStatus.idle;
+  final ProfileService _profileService = ProfileService();
 
   static const String _askMeOption = 'Ask me';
 
@@ -159,6 +165,7 @@ class _IncompleteProfileWizardState extends State<IncompleteProfileWizard> {
       text: widget.profile.firstName ?? '',
     );
     _originalUsername = widget.profile.firstName?.trim();
+    _firstNameController.addListener(_onUsernameChanged);
     _bioController = TextEditingController(text: widget.profile.bio ?? '');
 
     _selectedCountry = (widget.profile.location != null &&
@@ -585,8 +592,48 @@ class _IncompleteProfileWizardState extends State<IncompleteProfileWizard> {
     );
   }
 
+  void _onUsernameChanged() {
+    _usernameDebounce?.cancel();
+    final trimmed = _firstNameController.text.trim();
+    final normalized = ProfileService.normalizeUsername(trimmed);
+    final originalNormalized = ProfileService.normalizeUsername(
+      _originalUsername ?? '',
+    );
+
+    if (normalized.isEmpty || normalized == originalNormalized) {
+      if (_usernameStatus != UsernameCheckStatus.idle) {
+        setState(() => _usernameStatus = UsernameCheckStatus.idle);
+      }
+      return;
+    }
+
+    setState(() => _usernameStatus = UsernameCheckStatus.checking);
+    final checkId = ++_usernameCheckId;
+    final currentUid = FirebaseAuth.instance.currentUser?.uid;
+
+    _usernameDebounce = Timer(const Duration(milliseconds: 450), () async {
+      try {
+        final available = await _profileService.isUsernameAvailable(
+          trimmed,
+          excludeUid: currentUid,
+        );
+        if (!mounted || checkId != _usernameCheckId) return;
+        setState(() {
+          _usernameStatus = available
+              ? UsernameCheckStatus.available
+              : UsernameCheckStatus.taken;
+        });
+      } catch (_) {
+        if (!mounted || checkId != _usernameCheckId) return;
+        setState(() => _usernameStatus = UsernameCheckStatus.error);
+      }
+    });
+  }
+
   @override
   void dispose() {
+    _usernameDebounce?.cancel();
+    _firstNameController.removeListener(_onUsernameChanged);
     _pageController.dispose();
     _firstNameController.dispose();
     _bioController.dispose();
@@ -608,6 +655,18 @@ class _IncompleteProfileWizardState extends State<IncompleteProfileWizard> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Please enter a username to continue.'),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
+      return;
+    }
+
+    if (_currentPage == 0 && _usernameStatus == UsernameCheckStatus.taken) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'This username is already taken. Please choose another one.',
+          ),
           backgroundColor: Colors.redAccent,
         ),
       );
@@ -1881,6 +1940,9 @@ class _IncompleteProfileWizardState extends State<IncompleteProfileWizard> {
                                     controller: _firstNameController,
                                     hint: languageProvider.getString('enter_first_name'),
                                     icon: Iconsax.user,
+                                  ),
+                                  UsernameAvailabilityIndicator(
+                                    status: _usernameStatus,
                                   ),
                                   const SizedBox(height: 24),
                                   _buildDatePicker(

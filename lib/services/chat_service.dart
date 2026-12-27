@@ -2,17 +2,26 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
+import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
 import '../models/chat_model.dart';
+import 'connectivity_service.dart';
 import 'local_db_service.dart';
 import 'profile_service.dart';
 import '../config/app_config.dart';
 
 class ChatService {
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
-
   final LocalDbService _localDb = LocalDbService();
+  final ConnectivityService _connectivity = ConnectivityService();
+
+  static final StreamController<String> _localUpdates =
+      StreamController<String>.broadcast();
+  static bool _isSyncing = false;
+
+  /// Stream notified whenever a chat's local cache changes (offline send / sync complete).
+  static Stream<String> get localUpdates => _localUpdates.stream;
 
   // Change this to your actual PHP server endpoint
   static const String _uploadEndpoint = AppConfig.chatMediaUploadUrl;
@@ -23,39 +32,50 @@ class ChatService {
     return '${sorted[0]}_${sorted[1]}';
   }
 
-  /// Creates a chat if it doesn't exist, returns the chat ID
+  /// Creates a chat if it doesn't exist, returns the chat ID.
+  /// Offline-first: returns deterministic chat ID immediately when offline.
   Future<String> getOrCreateChat(String myUid, String otherUid) async {
     final chatId = getChatId(myUid, otherUid);
-    final docRef = _firestore.collection('chats').doc(chatId);
-    final doc = await docRef.get();
+    final isOnline = await _connectivity.checkConnectivity();
+    if (!isOnline) {
+      return chatId;
+    }
 
-    final isMatched = await ProfileService().checkMatchStatus(myUid, otherUid);
+    try {
+      final docRef = _firestore.collection('chats').doc(chatId);
+      final doc = await docRef.get();
 
-    if (!doc.exists) {
-      await docRef.set({
-        'participants': [myUid, otherUid],
-        'lastMessage': '',
-        'lastMessageTime': FieldValue.serverTimestamp(),
-        'lastMessageSenderId': '',
-        'unreadCount': {myUid: 0, otherUid: 0},
-        'createdAt': FieldValue.serverTimestamp(),
-        'requestStatus': isMatched ? 'accepted' : 'pending',
-        'requestSenderId': isMatched ? null : myUid,
-      });
-    } else {
-      final data = doc.data() as Map<String, dynamic>;
-      if (!isMatched && data['requestStatus'] == null) {
-        await docRef.update({
-          'requestStatus': 'pending',
-          'requestSenderId': myUid,
+      final isMatched = await ProfileService().checkMatchStatus(myUid, otherUid);
+
+      if (!doc.exists) {
+        await docRef.set({
+          'participants': [myUid, otherUid],
+          'lastMessage': '',
+          'lastMessageTime': FieldValue.serverTimestamp(),
+          'lastMessageSenderId': '',
+          'unreadCount': {myUid: 0, otherUid: 0},
+          'createdAt': FieldValue.serverTimestamp(),
+          'requestStatus': isMatched ? 'accepted' : 'pending',
+          'requestSenderId': isMatched ? null : myUid,
         });
+      } else {
+        final data = doc.data() as Map<String, dynamic>;
+        if (!isMatched && data['requestStatus'] == null) {
+          await docRef.update({
+            'requestStatus': 'pending',
+            'requestSenderId': myUid,
+          });
+        }
       }
+    } catch (e) {
+      debugPrint('getOrCreateChat offline fallback for $chatId: $e');
     }
 
     return chatId;
   }
 
-  /// Sends a message and updates the chat meta
+  /// Sends a message offline-first: saves locally as 'pending' immediately,
+  /// updates the cached chat list, and syncs to Firestore when online.
   Future<void> sendMessage({
     required String chatId,
     required String senderId,
@@ -71,81 +91,168 @@ class ChatService {
 
     final msgRef =
         _firestore.collection('chats').doc(chatId).collection('messages').doc();
+    final now = DateTime.now();
 
-    // --- Daily Free Message Limit Check ---
-    final senderRef = _firestore.collection('users').doc(senderId);
-    final senderDoc = await senderRef.get();
-    if (senderDoc.exists) {
-      final data = senderDoc.data() as Map<String, dynamic>;
-      final bool isPremium = data['isPremium'] == true;
-      
-      if (!isPremium) {
-        final String today = DateTime.now().toIso8601String().split('T')[0];
-        final String? lastReset = data['lastMessageResetDate']?.toString();
-        int dailyCount = (data['dailyMessageCount'] as num?)?.toInt() ?? 0;
-        
-        if (lastReset != today) {
-          dailyCount = 0;
-        }
-        
-        // Client-side handles charging 10 sparks per message for non-members (free for membership users).
-        
-        await senderRef.update({
-          'dailyMessageCount': dailyCount + 1,
-          'lastMessageResetDate': today,
-        });
-      }
-    }
-    // ----------------------------------------
-
-    // Create a local message object for caching
     final localMessage = ChatMessage(
       id: msgRef.id,
       senderId: senderId,
       text: trimmed,
-      timestamp: DateTime.now(),
+      timestamp: now,
       isRead: false,
-      isDelivered: true,
+      isDelivered: false,
       messageType: messageType,
       replyToId: replyToId,
       replyToText: replyToText,
       replyToSenderName: replyToSenderName,
+      syncStatus: 'pending',
+      receiverId: receiverId,
     );
 
+    // 1. Always persist locally first so the message appears immediately offline.
+    await _localDb.insertMessage(localMessage, chatId);
+    await _localDb.updateChatLastMessageLocal(
+      chatId: chatId,
+      senderId: senderId,
+      receiverId: receiverId,
+      lastMessage: trimmed,
+      lastMessageTime: now,
+    );
+    _localUpdates.add(chatId);
+
+    // 2. Attempt immediate sync if online; otherwise keep queued for reconnect.
+    final isOnline = await _connectivity.checkConnectivity();
+    if (!isOnline) {
+      debugPrint('Offline: message ${localMessage.id} queued for sync.');
+      return;
+    }
+
     try {
-      final batch = _firestore.batch();
+      await _syncSingleMessage(
+        chatId: chatId,
+        receiverId: receiverId,
+        message: localMessage,
+      );
+    } catch (e) {
+      debugPrint('Send sync deferred for ${localMessage.id}: $e');
+      // Keep syncStatus = 'pending' so syncPendingMessages() retries on reconnect.
+    }
+  }
 
-      // Add message to Firestore
-      batch.set(msgRef, {
-        'senderId': senderId,
-        'text': trimmed,
-        'timestamp': FieldValue.serverTimestamp(),
-        'isRead': false,
-        'isDelivered': true,
-        'messageType': messageType.toString().split('.').last,
-        'replyToId': replyToId,
-        'replyToText': replyToText,
-        'replyToSenderName': replyToSenderName,
-      });
+  Future<void> _syncSingleMessage({
+    required String chatId,
+    required String receiverId,
+    required ChatMessage message,
+  }) async {
+    // Update daily message count for non-premium users (best effort).
+    try {
+      final senderRef = _firestore.collection('users').doc(message.senderId);
+      final senderDoc = await senderRef.get();
+      if (senderDoc.exists) {
+        final data = senderDoc.data() as Map<String, dynamic>;
+        final bool isPremium = data['isPremium'] == true;
+        if (!isPremium) {
+          final String today = DateTime.now().toIso8601String().split('T')[0];
+          final String? lastReset = data['lastMessageResetDate']?.toString();
+          int dailyCount = (data['dailyMessageCount'] as num?)?.toInt() ?? 0;
+          if (lastReset != today) {
+            dailyCount = 0;
+          }
+          await senderRef.update({
+            'dailyMessageCount': dailyCount + 1,
+            'lastMessageResetDate': today,
+          });
+        }
+      }
+    } catch (e) {
+      debugPrint('Daily message count update skipped during sync: $e');
+    }
 
-      // Update chat metadata + increment receiver unread count
-      final chatRef = _firestore.collection('chats').doc(chatId);
-      batch.update(chatRef, {
-        'lastMessage': trimmed,
+    final chatRef = _firestore.collection('chats').doc(chatId);
+    final msgRef = chatRef.collection('messages').doc(message.id);
+
+    // Ensure the parent chat document exists (e.g. created while offline).
+    final chatSnap = await chatRef.get();
+    final batch = _firestore.batch();
+
+    if (!chatSnap.exists) {
+      batch.set(chatRef, {
+        'participants': [message.senderId, receiverId],
+        'lastMessage': message.text,
         'lastMessageTime': FieldValue.serverTimestamp(),
-        'lastMessageSenderId': senderId,
+        'lastMessageSenderId': message.senderId,
+        'unreadCount': {message.senderId: 0, receiverId: 1},
+        'createdAt': FieldValue.serverTimestamp(),
+        'requestStatus': 'accepted',
+      }, SetOptions(merge: true));
+    } else {
+      batch.update(chatRef, {
+        'lastMessage': message.text,
+        'lastMessageTime': FieldValue.serverTimestamp(),
+        'lastMessageSenderId': message.senderId,
         'unreadCount.$receiverId': FieldValue.increment(1),
       });
+    }
 
-      await batch.commit();
+    batch.set(msgRef, {
+      'senderId': message.senderId,
+      'text': message.text,
+      'timestamp': FieldValue.serverTimestamp(),
+      'isRead': false,
+      'isDelivered': true,
+      'messageType': message.messageType.toString().split('.').last,
+      if (message.mediaUrl != null) 'mediaUrl': message.mediaUrl,
+      if (message.voiceDuration != null) 'voiceDuration': message.voiceDuration,
+      'replyToId': message.replyToId,
+      'replyToText': message.replyToText,
+      'replyToSenderName': message.replyToSenderName,
+    });
 
-      // Cache locally after successful send
-      await _localDb.insertMessage(localMessage, chatId);
-    } catch (e) {
-      debugPrint('Error sending message: $e');
-      // Still cache locally even if Firestore fails
-      await _localDb.insertMessage(localMessage, chatId);
-      rethrow;
+    await batch.commit();
+    await _localDb.markMessageSynced(message.id);
+    _localUpdates.add(chatId);
+  }
+
+  /// Syncs all locally queued ('pending') messages to Firestore in order.
+  Future<void> syncPendingMessages() async {
+    if (_isSyncing) return;
+    final isOnline = await _connectivity.checkConnectivity();
+    if (!isOnline) return;
+
+    _isSyncing = true;
+    try {
+      final pending = await _localDb.getPendingMessages();
+      if (pending.isEmpty) return;
+
+      debugPrint('Syncing ${pending.length} pending chat message(s)...');
+      for (final item in pending) {
+        final chatId = item['chatId'] as String;
+        final message = item['message'] as ChatMessage;
+        String receiverId = (item['receiverId'] as String?) ?? '';
+
+        if (receiverId.isEmpty) {
+          final parts = chatId.split('_');
+          receiverId = parts.firstWhere(
+            (id) => id != message.senderId,
+            orElse: () => '',
+          );
+        }
+
+        if (receiverId.isEmpty) continue;
+
+        try {
+          await _syncSingleMessage(
+            chatId: chatId,
+            receiverId: receiverId,
+            message: message,
+          );
+        } catch (e) {
+          debugPrint('Failed to sync pending message ${message.id}: $e');
+          // Stop on first failure (likely lost connection again); retry next reconnect.
+          break;
+        }
+      }
+    } finally {
+      _isSyncing = false;
     }
   }
 
@@ -619,62 +726,98 @@ class ChatService {
     }
   }
 
-  /// Smart stream that combines cached + new messages with pagination support
+  /// Offline-first stream: immediately emits cached SQLite messages (including
+  /// locally queued 'pending' messages), then keeps merging live Firestore updates
+  /// and local outbox changes in real time.
   Stream<List<ChatMessage>> getMessagesStreamSmart(
     String chatId, {
     int limit = 25,
-  }) async* {
-    try {
-      // 1. First, yield cached messages from local DB for instant UX (limited to batch size)
+  }) {
+    late StreamController<List<ChatMessage>> controller;
+    StreamSubscription<QuerySnapshot>? firestoreSub;
+    StreamSubscription<String>? localSub;
+    List<ChatMessage> latestRemote = const [];
+
+    Future<void> emitMerged() async {
+      if (controller.isClosed) return;
       final cachedMessages = await _localDb.getMessagesForChat(chatId);
-      if (cachedMessages.isNotEmpty) {
-        final recentCached = cachedMessages.length > limit
-            ? cachedMessages.sublist(cachedMessages.length - limit)
-            : cachedMessages;
-        final sortedCached = List<ChatMessage>.from(recentCached)
-          ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
-        yield sortedCached;
+      final Map<String, ChatMessage> messageMap = {};
+
+      // Start with cached messages (ensures offline history & pending queue are visible).
+      for (final msg in cachedMessages) {
+        messageMap[msg.id] = msg;
       }
 
-      // 2. Stream latest `limit` messages from Firestore for this chat.
-      yield* _firestore
-          .collection('chats')
-          .doc(chatId)
-          .collection('messages')
-          .orderBy('timestamp', descending: true)
-          .limit(limit)
-          .snapshots(includeMetadataChanges: true)
-          .map((snap) {
-        final firestoreMessages = snap.docs.map(ChatMessage.fromDoc).toList();
-
-        // Cache new messages
-        if (firestoreMessages.isNotEmpty) {
-          _localDb.insertMessages(firestoreMessages, chatId);
-        }
-
-        // Deduplicate and ensure descending order (newest first)
-        final Map<String, ChatMessage> messageMap = {};
-        for (var msg in firestoreMessages) {
+      // Overlay synced Firestore messages (authoritative server state).
+      for (final msg in latestRemote) {
+        final existing = messageMap[msg.id];
+        if (existing != null &&
+            existing.syncStatus == 'pending' &&
+            msg.syncStatus == 'pending') {
+          messageMap[msg.id] = existing;
+        } else {
           messageMap[msg.id] = msg;
         }
+      }
 
-        final combinedMessages = messageMap.values.toList();
-        combinedMessages.sort((a, b) => b.timestamp.compareTo(a.timestamp));
+      final combined = messageMap.values.toList()
+        ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
 
-        return combinedMessages;
-      }).handleError((error) {
-        debugPrint('Error in smart message stream: $error');
-        final fallback = cachedMessages.length > limit
-            ? cachedMessages.sublist(cachedMessages.length - limit)
-            : cachedMessages;
-        final sortedFallback = List<ChatMessage>.from(fallback)
-          ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
-        return sortedFallback;
-      });
-    } catch (e) {
-      debugPrint('Error in initial message load: $e');
-      yield [];
+      final limited = combined.length > limit
+          ? combined.sublist(0, limit)
+          : combined;
+
+      if (!controller.isClosed) {
+        controller.add(limited);
+      }
     }
+
+    controller = StreamController<List<ChatMessage>>(
+      onListen: () {
+        // 1. Emit cached messages immediately for instant offline-first rendering.
+        emitMerged();
+
+        // 2. Re-emit whenever a local send or sync completion happens for this chat.
+        localSub = localUpdates
+            .where((updatedChatId) => updatedChatId == chatId)
+            .listen((_) => emitMerged());
+
+        // 3. Stream live Firestore messages and persist them to SQLite.
+        firestoreSub = _firestore
+            .collection('chats')
+            .doc(chatId)
+            .collection('messages')
+            .orderBy('timestamp', descending: true)
+            .limit(limit)
+            .snapshots(includeMetadataChanges: true)
+            .listen(
+          (snap) async {
+            final firestoreMessages =
+                snap.docs.map(ChatMessage.fromDoc).toList();
+            latestRemote = firestoreMessages;
+
+            final syncedMessages = firestoreMessages
+                .where((m) => m.syncStatus == 'synced')
+                .toList();
+            if (syncedMessages.isNotEmpty) {
+              await _localDb.insertMessages(syncedMessages, chatId);
+            }
+
+            await emitMerged();
+          },
+          onError: (error) {
+            debugPrint('Error in smart message stream (using cache): $error');
+            emitMerged();
+          },
+        );
+      },
+      onCancel: () async {
+        await firestoreSub?.cancel();
+        await localSub?.cancel();
+      },
+    );
+
+    return controller.stream;
   }
 
   /// Upload a voice note (.m4a) to PHP backend server
@@ -733,20 +876,11 @@ class ChatService {
   }
 
   Stream<List<Chat>> getChatsStream(String uid) {
-    return _firestore
-        .collection('chats')
-        .where('participants', arrayContains: uid)
-        .snapshots()
-        .map((snap) {
-      final chats = snap.docs
-          .map(Chat.fromDoc)
-          .where((chat) => !chat.deletedBy.contains(uid))
-          .toList();
-      // Cache chats to local DB
-      for (final chat in chats) {
-        _localDb.insertOrUpdateChat(chat);
-      }
-      // Sort on client side: Super Requests first, then by time
+    late StreamController<List<Chat>> controller;
+    StreamSubscription<QuerySnapshot>? firestoreSub;
+    StreamSubscription<String>? localSub;
+
+    List<Chat> sortChats(List<Chat> chats) {
       chats.sort((a, b) {
         if (a.isSuperRequest && !b.isSuperRequest) return -1;
         if (!a.isSuperRequest && b.isSuperRequest) return 1;
@@ -758,11 +892,52 @@ class ChatService {
         return bTime.compareTo(aTime);
       });
       return chats;
-    }).handleError((error) {
-      debugPrint('Error in getChatsStream: $error');
-      // Return cached chats on error
-      return _localDb.getChatsForUser(uid);
-    });
+    }
+
+    Future<void> emitCached() async {
+      if (controller.isClosed) return;
+      final cached = await _localDb.getChatsForUser(uid);
+      if (!controller.isClosed) {
+        controller.add(sortChats(List<Chat>.from(cached)));
+      }
+    }
+
+    controller = StreamController<List<Chat>>(
+      onListen: () {
+        emitCached();
+
+        localSub = localUpdates.listen((_) => emitCached());
+
+        firestoreSub = _firestore
+            .collection('chats')
+            .where('participants', arrayContains: uid)
+            .snapshots()
+            .listen(
+          (snap) async {
+            final chats = snap.docs
+                .map(Chat.fromDoc)
+                .where((chat) => !chat.deletedBy.contains(uid))
+                .toList();
+            for (final chat in chats) {
+              await _localDb.insertOrUpdateChat(chat);
+            }
+            if (!controller.isClosed) {
+              controller.add(sortChats(chats));
+            }
+          },
+          onError: (error) {
+            debugPrint('Error in getChatsStream (using cache): $error');
+            emitCached();
+          },
+        );
+      },
+      onCancel: () async {
+        await firestoreSub?.cancel();
+        await localSub?.cancel();
+      },
+    );
+
+    return controller.stream;
   }
 
   /// Deletes a chat for the specific user (soft delete on server + remove from local DB)

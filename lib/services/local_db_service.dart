@@ -23,7 +23,7 @@ class LocalDbService {
 
     return await openDatabase(
       path,
-      version: 6,
+      version: 7,
       onCreate: _createTables,
       onUpgrade: _upgradeDb,
     );
@@ -46,6 +46,10 @@ class LocalDbService {
       try { await db.execute('ALTER TABLE messages ADD COLUMN replyToId TEXT'); } catch (_) {}
       try { await db.execute('ALTER TABLE messages ADD COLUMN replyToText TEXT'); } catch (_) {}
       try { await db.execute('ALTER TABLE messages ADD COLUMN replyToSenderName TEXT'); } catch (_) {}
+    }
+    if (oldVersion < 7) {
+      try { await db.execute("ALTER TABLE messages ADD COLUMN syncStatus TEXT NOT NULL DEFAULT 'synced'"); } catch (_) {}
+      try { await db.execute('ALTER TABLE messages ADD COLUMN receiverId TEXT'); } catch (_) {}
     }
   }
 
@@ -70,6 +74,8 @@ class LocalDbService {
         replyToId TEXT,
         replyToText TEXT,
         replyToSenderName TEXT,
+        syncStatus TEXT NOT NULL DEFAULT 'synced',
+        receiverId TEXT,
         createdAt INTEGER NOT NULL
       )
     ''');
@@ -123,6 +129,8 @@ class LocalDbService {
         'replyToId': msg.replyToId,
         'replyToText': msg.replyToText,
         'replyToSenderName': msg.replyToSenderName,
+        'syncStatus': msg.syncStatus,
+        'receiverId': msg.receiverId,
         'createdAt': DateTime.now().millisecondsSinceEpoch,
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
@@ -152,6 +160,8 @@ class LocalDbService {
           'replyToId': msg.replyToId,
           'replyToText': msg.replyToText,
           'replyToSenderName': msg.replyToSenderName,
+          'syncStatus': msg.syncStatus,
+          'receiverId': msg.receiverId,
           'createdAt': DateTime.now().millisecondsSinceEpoch,
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
@@ -196,8 +206,88 @@ class LocalDbService {
               replyToId: row['replyToId'] as String?,
               replyToText: row['replyToText'] as String?,
               replyToSenderName: row['replyToSenderName'] as String?,
+              syncStatus: (row['syncStatus'] as String?) ?? 'synced',
+              receiverId: row['receiverId'] as String?,
             ))
         .toList();
+  }
+
+  /// Returns all locally queued messages waiting to be synced to Firestore.
+  Future<List<Map<String, dynamic>>> getPendingMessages() async {
+    final db = await database;
+    final rows = await db.query(
+      'messages',
+      where: "syncStatus = 'pending'",
+      orderBy: 'timestamp ASC',
+    );
+    return rows.map((row) {
+      return {
+        'chatId': row['chatId'] as String,
+        'receiverId': row['receiverId'] as String?,
+        'message': ChatMessage(
+          id: row['id'] as String,
+          senderId: row['senderId'] as String,
+          text: row['text'] as String,
+          timestamp: DateTime.fromMillisecondsSinceEpoch(row['timestamp'] as int),
+          isRead: (row['isRead'] as int) == 1,
+          isDelivered: (row['isDelivered'] as int) == 1,
+          messageType: _parseLocalMessageType(row['messageType'] as String?),
+          mediaUrl: row['mediaUrl'] as String?,
+          voiceDuration: row['voiceDuration'] as int?,
+          isEdited: (row['isEdited'] as int) == 1,
+          isDeleted: (row['isDeleted'] as int) == 1,
+          giftType: row['giftType'] as String?,
+          giftValue: row['giftValue'] as int?,
+          replyToId: row['replyToId'] as String?,
+          replyToText: row['replyToText'] as String?,
+          replyToSenderName: row['replyToSenderName'] as String?,
+          syncStatus: (row['syncStatus'] as String?) ?? 'pending',
+          receiverId: row['receiverId'] as String?,
+        ),
+      };
+    }).toList();
+  }
+
+  Future<void> markMessageSynced(String msgId) async {
+    final db = await database;
+    await db.update(
+      'messages',
+      {'syncStatus': 'synced', 'isDelivered': 1},
+      where: 'id = ?',
+      whereArgs: [msgId],
+    );
+  }
+
+  Future<void> markMessageFailed(String msgId) async {
+    final db = await database;
+    await db.update(
+      'messages',
+      {'syncStatus': 'failed'},
+      where: 'id = ?',
+      whereArgs: [msgId],
+    );
+  }
+
+  Future<void> updateChatLastMessageLocal({
+    required String chatId,
+    required String senderId,
+    required String receiverId,
+    required String lastMessage,
+    required DateTime lastMessageTime,
+  }) async {
+    final existing = await getChatById(chatId);
+    final updated = Chat(
+      id: chatId,
+      participants: existing?.participants.isNotEmpty == true
+          ? existing!.participants
+          : [senderId, receiverId],
+      lastMessage: lastMessage,
+      lastMessageTime: lastMessageTime,
+      lastMessageSenderId: senderId,
+      unreadCount: existing?.unreadCount ?? {senderId: 0, receiverId: 0},
+      isSuperRequest: existing?.isSuperRequest ?? false,
+    );
+    await insertOrUpdateChat(updated);
   }
 
   Future<void> updateMessageReadStatus(String msgId, bool isRead) async {

@@ -2,11 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:iconsax/iconsax.dart';
 import 'package:intl_phone_field/country_picker_dialog.dart';
 import 'package:intl_phone_field/intl_phone_field.dart';
+import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import '../../widgets/social_login_button.dart';
 import '../../services/auth_service.dart';
 import '../../services/profile_service.dart';
+import '../../widgets/username_availability_indicator.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:provider/provider.dart';
 import '../../providers/language_provider.dart';
@@ -28,16 +30,52 @@ class _SignUpScreenState extends State<SignUpScreen> {
   String _phoneNumber = '';
   String _detectedCountryCode = 'US';
   final _authService = AuthService();
+  final _profileService = ProfileService();
+  Timer? _usernameDebounce;
+  int _usernameCheckId = 0;
+  UsernameCheckStatus _usernameStatus = UsernameCheckStatus.idle;
   bool _isLoading = false;
 
   @override
   void initState() {
     super.initState();
     _detectCountry();
+    _nameController.addListener(_onUsernameChanged);
+  }
+
+  void _onUsernameChanged() {
+    _usernameDebounce?.cancel();
+    final trimmed = _nameController.text.trim();
+    if (trimmed.isEmpty) {
+      if (_usernameStatus != UsernameCheckStatus.idle) {
+        setState(() => _usernameStatus = UsernameCheckStatus.idle);
+      }
+      return;
+    }
+
+    setState(() => _usernameStatus = UsernameCheckStatus.checking);
+    final checkId = ++_usernameCheckId;
+
+    _usernameDebounce = Timer(const Duration(milliseconds: 450), () async {
+      try {
+        final available = await _profileService.isUsernameAvailable(trimmed);
+        if (!mounted || checkId != _usernameCheckId) return;
+        setState(() {
+          _usernameStatus = available
+              ? UsernameCheckStatus.available
+              : UsernameCheckStatus.taken;
+        });
+      } catch (_) {
+        if (!mounted || checkId != _usernameCheckId) return;
+        setState(() => _usernameStatus = UsernameCheckStatus.error);
+      }
+    });
   }
 
   @override
   void dispose() {
+    _usernameDebounce?.cancel();
+    _nameController.removeListener(_onUsernameChanged);
     _nameController.dispose();
     _emailController.dispose();
     _passwordController.dispose();
@@ -229,6 +267,7 @@ class _SignUpScreenState extends State<SignUpScreen> {
                 hintText: languageProvider.getString('full_name'),
                 icon: Iconsax.user,
               ),
+              UsernameAvailabilityIndicator(status: _usernameStatus),
               const SizedBox(height: 12),
               _buildTextField(
                 controller: _emailController,
