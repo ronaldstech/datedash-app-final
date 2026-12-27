@@ -5,7 +5,7 @@ import 'package:flutter/foundation.dart';
 class PushNotificationService {
   final FirebaseMessaging _fcm = FirebaseMessaging.instance;
 
-  // Initialize notifications (handlers only — permission is requested via onboarding modal)
+  // Register message handlers without prompting for notification permission.
   Future<void> initialize() async {
     try {
       // 1. Setup background messaging handler

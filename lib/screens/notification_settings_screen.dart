@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:iconsax/iconsax.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import '../providers/language_provider.dart';
 
 class NotificationSettingsScreen extends StatefulWidget {
@@ -46,6 +47,29 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
     await prefs.setBool(key, val);
   }
 
+  Future<void> _setMasterNotifications(bool enabled) async {
+    if (enabled) {
+      final settings = await FirebaseMessaging.instance.requestPermission(
+        alert: true,
+        badge: true,
+        sound: true,
+      );
+      final granted = settings.authorizationStatus == AuthorizationStatus.authorized ||
+          settings.authorizationStatus == AuthorizationStatus.provisional;
+      if (!granted) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Notification permission was not granted.')),
+          );
+        }
+        return;
+      }
+    }
+    if (!mounted) return;
+    setState(() => _masterEnabled = enabled);
+    await _updatePref('notif_master', enabled);
+  }
+
   @override
   Widget build(BuildContext context) {
     final languageProvider = context.watch<LanguageProvider>();
@@ -76,10 +100,7 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
                   title: languageProvider.getString('notif_allow'),
                   subtitle: languageProvider.getString('notif_allow_sub'),
                   value: _masterEnabled,
-                  onChanged: (val) {
-                    setState(() => _masterEnabled = val);
-                    _updatePref('notif_master', val);
-                  },
+                  onChanged: _setMasterNotifications,
                   activeThumbColor: primaryPink,
                 ),
                 const SizedBox(height: 10),

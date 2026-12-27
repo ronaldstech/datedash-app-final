@@ -26,6 +26,9 @@ subprojects {
             android?.compileSdkVersion(36)
             android?.ndkVersion = "30.0.16248370"
         }
+        if (plugins.hasPlugin("com.android.library") && configurations.findByName("compileOnly") != null) {
+            dependencies.add("compileOnly", "org.checkerframework:checker-qual:3.49.2")
+        }
     }
     if (state.executed) {
         configureAndroid()

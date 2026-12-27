@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:iconsax/iconsax.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -531,6 +532,19 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _startRecording() async {
     final languageProvider = context.read<LanguageProvider>();
+    final microphonePermission = await Permission.microphone.request();
+    if (!microphonePermission.isGranted) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              languageProvider.getString('microphone_permission_denied'),
+            ),
+          ),
+        );
+      }
+      return;
+    }
     final hasPermission = await _recorder.hasPermission();
     if (!hasPermission) {
       if (mounted) {
