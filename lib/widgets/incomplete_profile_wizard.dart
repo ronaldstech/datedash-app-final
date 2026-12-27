@@ -751,7 +751,11 @@ class _IncompleteProfileWizardState extends State<IncompleteProfileWizard> {
       // ignore: avoid_redundant_argument_values
       LandingScreen.ignoreNextLock = true;
     } catch (_) {}
-    final List<XFile> images = await _picker.pickMultiImage();
+    final List<XFile> images = await _picker.pickMultiImage(
+      maxWidth: 1600,
+      maxHeight: 1600,
+      imageQuality: 85,
+    );
     if (images.isEmpty) return;
 
     if (!mounted) return;
@@ -776,75 +780,116 @@ class _IncompleteProfileWizardState extends State<IncompleteProfileWizard> {
     });
 
     int completed = 0;
-    for (var image in toUpload) {
-      try {
-        var request = http.MultipartRequest('POST', Uri.parse(_uploadUrl));
-        request.files.add(
-          await http.MultipartFile.fromPath('image', image.path),
-        );
+    int successCount = 0;
+    try {
+      for (var image in toUpload) {
+        try {
+          debugPrint('Uploading image to: $_uploadUrl');
+          var request = http.MultipartRequest('POST', Uri.parse(_uploadUrl));
+          request.files.add(
+            await http.MultipartFile.fromPath('image', image.path),
+          );
 
-        var response = await request.send();
-        if (response.statusCode == 200) {
-          var responseData = await response.stream.bytesToString();
-          var jsonResponse = json.decode(responseData);
+          var response = await request.send().timeout(
+            const Duration(seconds: 45),
+          );
+          var responseData = await response.stream
+              .bytesToString()
+              .timeout(const Duration(seconds: 30));
+          debugPrint(
+            'Upload response [${response.statusCode}]: $responseData',
+          );
 
-          if (jsonResponse['status'] == 'success') {
-            String imageUrl = jsonResponse['url'];
-            setState(() {
-              photos.add(imageUrl);
-              widget.profile.photos = photos;
-            });
+          if (response.statusCode == 200) {
+            var jsonResponse = json.decode(responseData);
+
+            if (jsonResponse['status'] == 'success') {
+              String imageUrl = jsonResponse['url'];
+              successCount++;
+              if (mounted) {
+                setState(() {
+                  photos.add(imageUrl);
+                  widget.profile.photos = photos;
+                });
+              }
+            } else {
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      'Server Error: ${jsonResponse['message'] ?? 'Unknown error'}',
+                    ),
+                    backgroundColor: Colors.red,
+                  ),
+                );
+              }
+            }
           } else {
+            String errorMessage = 'HTTP Error: ${response.statusCode}';
+            try {
+              final errorJson = json.decode(responseData);
+              if (errorJson is Map && errorJson['message'] != null) {
+                errorMessage = 'HTTP ${response.statusCode}: ${errorJson['message']}';
+              }
+            } catch (_) {
+              // Non-JSON response body (e.g. HTML 404/500 page)
+            }
             if (mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
-                  content: Text(
-                    'Server Error: ${jsonResponse['message'] ?? 'Unknown error'}',
-                  ),
+                  content: Text(errorMessage),
                   backgroundColor: Colors.red,
                 ),
               );
             }
           }
-        } else {
+        } catch (e) {
+          debugPrint('Upload error: $e');
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
-                content: Text('HTTP Error: ${response.statusCode}'),
+                content: Text('Upload failed: $e'),
                 backgroundColor: Colors.red,
               ),
             );
           }
+        } finally {
+          completed++;
+          if (mounted) {
+            setState(() {
+              _uploadProgress = completed / toUpload.length;
+            });
+          }
         }
-      } catch (e) {
-        debugPrint('Upload error: $e');
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Upload failed: $e'),
-              backgroundColor: Colors.red,
-            ),
-          );
+      }
+
+      if (!mounted) return;
+      if (successCount > 0) {
+        final provider = context.read<ProfileProvider>();
+        final user = FirebaseAuth.instance.currentUser;
+        if (user != null) {
+          await provider
+              .saveUserProfile(user.uid, widget.profile)
+              .timeout(const Duration(seconds: 20));
         }
-      } finally {
-        completed++;
+      }
+    } catch (e) {
+      debugPrint('Error saving uploaded photos: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to save uploaded photos: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
         setState(() {
-          _uploadProgress = completed / toUpload.length;
+          _isUploading = false;
         });
       }
     }
-
-    if (!mounted) return;
-    // Save updates
-    final provider = context.read<ProfileProvider>();
-    final user = FirebaseAuth.instance.currentUser;
-    if (user != null) {
-      await provider.saveUserProfile(user.uid, widget.profile);
-    }
-
-    setState(() {
-      _isUploading = false;
-    });
   }
 
   Widget _buildTextInput({

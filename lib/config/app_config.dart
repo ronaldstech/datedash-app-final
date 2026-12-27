@@ -11,7 +11,7 @@ class AppConfig {
   /// Profile photo upload endpoint (used by the profile wizard and the
   /// edit-profile screen).
   static const String profileImageUploadUrl =
-      'https://lynxtechmedia.com/ronaldstech/snellum/api/upload.php';
+      'https://snellum-api.last-minute-mw.online/index.php/api/v1/upload/profile';
 
   /// Chat image / voice upload endpoint.
   static const String chatMediaUploadUrl =
