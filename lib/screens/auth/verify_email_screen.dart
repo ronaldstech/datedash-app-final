@@ -267,6 +267,8 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
         MaterialPageRoute(builder: (_) => const LandingScreen()),
         (_) => false,
       );
+    } on UsernameAlreadyTakenException catch (e) {
+      setState(() => _errorMessage = e.message);
     } on FirebaseAuthException catch (e) {
       setState(() => _errorMessage = e.message ?? 'Authentication failed.');
     } catch (e) {

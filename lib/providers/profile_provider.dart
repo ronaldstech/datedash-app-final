@@ -195,9 +195,19 @@ class ProfileProvider with ChangeNotifier, WidgetsBindingObserver {
   }
 
   /// Saves or updates a UserProfile in Firestore
-  Future<void> saveUserProfile(String uid, UserProfile profile) async {
+  Future<void> saveUserProfile(
+    String uid,
+    UserProfile profile, {
+    bool checkUsernameUniqueness = false,
+    String? previousUsername,
+  }) async {
     try {
-      await _profileService.saveUserProfile(uid, profile);
+      await _profileService.saveUserProfile(
+        uid,
+        profile,
+        checkUsernameUniqueness: checkUsernameUniqueness,
+        previousUsername: previousUsername,
+      );
       // Local profile is updated via the stream listener in constructor
     } catch (e) {
       debugPrint('ProfileProvider: Error saving profile: $e');

@@ -50,6 +50,12 @@ class AuthService {
     String phoneNumber,
   ) async {
     try {
+      final trimmedName = name.trim();
+      final isAvailable = await _profileService.isUsernameAvailable(trimmedName);
+      if (!isAvailable) {
+        throw UsernameAlreadyTakenException();
+      }
+
       final cred = await _auth.createUserWithEmailAndPassword(
         email: email,
         password: password,
@@ -60,13 +66,14 @@ class AuthService {
         await _profileService.saveUserProfile(
           cred.user!.uid,
           UserProfile(
-            firstName: name,
+            firstName: trimmedName,
             phoneNumber: phoneNumber,
             sparks: 100,
             isEmailVerified: true,
             isVerified: true,
             verificationStatus: 'verified',
           ),
+          checkUsernameUniqueness: true,
         );
 
         // Log the signup reward

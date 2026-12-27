@@ -33,6 +33,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
 
   late PageController _pageController;
   int _currentPage = 0;
+  String? _originalUsername;
 
   @override
   void initState() {
@@ -54,6 +55,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
       final existingProfile = await _profileService.getUserProfile(user.uid);
       if (existingProfile != null) {
         _profile = existingProfile;
+        _originalUsername = existingProfile.firstName?.trim();
       } else {
         if (user.displayName != null) {
           _profile.firstName = user.displayName;
@@ -75,15 +77,36 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
     if (user == null) return;
 
     final languageProvider = context.read<LanguageProvider>();
+    final trimmedUsername = _profile.firstName?.trim() ?? '';
+    if (trimmedUsername.isEmpty) {
+      _showPremiumSnack('Username cannot be empty.', isError: true);
+      return;
+    }
+
+    final usernameChanged =
+        ProfileService.normalizeUsername(trimmedUsername) !=
+        ProfileService.normalizeUsername(_originalUsername ?? '');
+    _profile.firstName = trimmedUsername;
+
     setState(() => _isSaving = true);
     try {
-      await _profileService.saveUserProfile(user.uid, _profile);
+      await _profileService.saveUserProfile(
+        user.uid,
+        _profile,
+        checkUsernameUniqueness: usernameChanged,
+        previousUsername: _originalUsername,
+      );
+      _originalUsername = trimmedUsername;
       if (mounted) {
         _showPremiumSnack(
           languageProvider.getString('profile_saved_snack'),
           isSuccess: true,
         );
         Navigator.pop(context); // Return to summary screen after save
+      }
+    } on UsernameAlreadyTakenException catch (e) {
+      if (mounted) {
+        _showPremiumSnack(e.message, isError: true);
       }
     } catch (e) {
       if (mounted) {

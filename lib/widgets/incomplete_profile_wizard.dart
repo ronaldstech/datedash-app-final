@@ -13,6 +13,7 @@ import '../providers/language_provider.dart';
 import '../screens/landing_screen.dart';
 import '../screens/auth/sign_in_screen.dart';
 import '../services/auth_service.dart';
+import '../services/profile_service.dart';
 import '../config/app_config.dart';
 
 class IncompleteProfileWizard extends StatefulWidget {
@@ -37,6 +38,7 @@ class _IncompleteProfileWizardState extends State<IncompleteProfileWizard> {
 
   late TextEditingController _firstNameController;
   late TextEditingController _bioController;
+  String? _originalUsername;
 
   static const String _askMeOption = 'Ask me';
 
@@ -156,6 +158,7 @@ class _IncompleteProfileWizardState extends State<IncompleteProfileWizard> {
     _firstNameController = TextEditingController(
       text: widget.profile.firstName ?? '',
     );
+    _originalUsername = widget.profile.firstName?.trim();
     _bioController = TextEditingController(text: widget.profile.bio ?? '');
 
     _selectedCountry = (widget.profile.location != null &&
@@ -600,6 +603,22 @@ class _IncompleteProfileWizardState extends State<IncompleteProfileWizard> {
   }
 
   Future<void> _saveAndNext() async {
+    final trimmedUsername = _firstNameController.text.trim();
+    if (_currentPage == 0 && trimmedUsername.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please enter a username to continue.'),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
+      return;
+    }
+
+    final usernameChanged =
+        trimmedUsername.isNotEmpty &&
+        ProfileService.normalizeUsername(trimmedUsername) !=
+            ProfileService.normalizeUsername(_originalUsername ?? '');
+
     setState(() {
       _isSaving = true;
     });
@@ -608,7 +627,7 @@ class _IncompleteProfileWizardState extends State<IncompleteProfileWizard> {
     final profile = widget.profile;
 
     // Update local object
-    profile.firstName = _firstNameController.text.trim();
+    profile.firstName = trimmedUsername;
     profile.bio = _bioController.text.trim();
     if (_selectedCountry != null && _selectedCountry!.isNotEmpty) {
       profile.location = _selectedCountry!.trim();
@@ -660,9 +679,42 @@ class _IncompleteProfileWizardState extends State<IncompleteProfileWizard> {
 
     final user = FirebaseAuth.instance.currentUser;
     if (user != null) {
-      await provider.saveUserProfile(user.uid, profile);
+      try {
+        await provider.saveUserProfile(
+          user.uid,
+          profile,
+          checkUsernameUniqueness: usernameChanged || _currentPage == 0,
+          previousUsername: _originalUsername,
+        );
+        if (trimmedUsername.isNotEmpty) {
+          _originalUsername = trimmedUsername;
+        }
+      } on UsernameAlreadyTakenException catch (e) {
+        if (mounted) {
+          setState(() => _isSaving = false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(e.message),
+              backgroundColor: Colors.redAccent,
+            ),
+          );
+        }
+        return;
+      } catch (e) {
+        if (mounted) {
+          setState(() => _isSaving = false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Could not save profile: $e'),
+              backgroundColor: Colors.redAccent,
+            ),
+          );
+        }
+        return;
+      }
     }
 
+    if (!mounted) return;
     setState(() {
       _isSaving = false;
     });

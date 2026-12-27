@@ -5,11 +5,125 @@ import 'package:geolocator/geolocator.dart';
 import '../models/user_profile_model.dart';
 import 'notification_service.dart';
 
+class UsernameAlreadyTakenException implements Exception {
+  final String message;
+  UsernameAlreadyTakenException([
+    this.message = 'This username is already taken. Please choose another one.',
+  ]);
+
+  @override
+  String toString() => message;
+}
+
 class ProfileService {
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
 
   // Collection Reference
   CollectionReference get _usersCollection => _firestore.collection('users');
+  CollectionReference get _usernamesCollection =>
+      _firestore.collection('usernames');
+
+  /// Normalizes a username for case-insensitive uniqueness checks.
+  static String normalizeUsername(String username) =>
+      username.trim().toLowerCase();
+
+  /// Returns true if [username] is not claimed by any other user.
+  Future<bool> isUsernameAvailable(
+    String username, {
+    String? excludeUid,
+  }) async {
+    final trimmed = username.trim();
+    final normalized = normalizeUsername(trimmed);
+    if (normalized.isEmpty) return false;
+
+    try {
+      // 1. Check the dedicated usernames index (case-insensitive)
+      final usernameDoc = await _usernamesCollection.doc(normalized).get();
+      if (usernameDoc.exists) {
+        final data = usernameDoc.data() as Map<String, dynamic>?;
+        final ownerUid = data?['uid']?.toString();
+        if (ownerUid != null && ownerUid != excludeUid) {
+          return false;
+        }
+      }
+
+      // 2. Check users with normalized field (catches legacy/unsynced records)
+      final normalizedQuery = await _usersCollection
+          .where('firstNameNormalized', isEqualTo: normalized)
+          .limit(2)
+          .get();
+      for (final doc in normalizedQuery.docs) {
+        if (doc.id != excludeUid) return false;
+      }
+
+      // 3. Fallback exact-match check for legacy users without firstNameNormalized
+      final exactQuery = await _usersCollection
+          .where('firstName', isEqualTo: trimmed)
+          .limit(2)
+          .get();
+      for (final doc in exactQuery.docs) {
+        if (doc.id != excludeUid) return false;
+      }
+
+      return true;
+    } catch (e) {
+      debugPrint('Error checking username availability: $e');
+      rethrow;
+    }
+  }
+
+  /// Atomically claims [newUsername] for [uid] and releases [previousUsername] if owned by [uid].
+  Future<void> claimUsername(
+    String uid,
+    String newUsername, {
+    String? previousUsername,
+  }) async {
+    final trimmed = newUsername.trim();
+    final newKey = normalizeUsername(trimmed);
+    if (newKey.isEmpty) {
+      throw UsernameAlreadyTakenException('Username cannot be empty.');
+    }
+
+    // Check legacy user documents that may not yet have a doc in `usernames`.
+    final available = await isUsernameAvailable(trimmed, excludeUid: uid);
+    if (!available) {
+      throw UsernameAlreadyTakenException();
+    }
+
+    final oldKey = previousUsername != null
+        ? normalizeUsername(previousUsername)
+        : '';
+
+    await _firestore.runTransaction((transaction) async {
+      final newRef = _usernamesCollection.doc(newKey);
+      final newSnap = await transaction.get(newRef);
+
+      if (newSnap.exists) {
+        final data = newSnap.data() as Map<String, dynamic>?;
+        final ownerUid = data?['uid']?.toString();
+        if (ownerUid != null && ownerUid != uid) {
+          throw UsernameAlreadyTakenException();
+        }
+      }
+
+      if (oldKey.isNotEmpty && oldKey != newKey) {
+        final oldRef = _usernamesCollection.doc(oldKey);
+        final oldSnap = await transaction.get(oldRef);
+        if (oldSnap.exists) {
+          final oldData = oldSnap.data() as Map<String, dynamic>?;
+          if (oldData?['uid']?.toString() == uid) {
+            transaction.delete(oldRef);
+          }
+        }
+      }
+
+      transaction.set(newRef, {
+        'uid': uid,
+        'username': trimmed,
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+    });
+  }
 
   /// Fetches a UserProfile from Firestore
   Future<UserProfile?> getUserProfile(String uid) async {
@@ -116,11 +230,29 @@ class ProfileService {
   }
 
   /// Saves or updates a UserProfile in Firestore
-  Future<void> saveUserProfile(String uid, UserProfile profile) async {
+  Future<void> saveUserProfile(
+    String uid,
+    UserProfile profile, {
+    bool checkUsernameUniqueness = false,
+    String? previousUsername,
+  }) async {
     try {
-      await _usersCollection
-          .doc(uid)
-          .set(profile.toMap(), SetOptions(merge: true));
+      final data = profile.toMap();
+      final trimmedName = profile.firstName?.trim();
+      if (trimmedName != null && trimmedName.isNotEmpty) {
+        profile.firstName = trimmedName;
+        data['firstName'] = trimmedName;
+        data['firstNameNormalized'] = normalizeUsername(trimmedName);
+
+        if (checkUsernameUniqueness) {
+          await claimUsername(
+            uid,
+            trimmedName,
+            previousUsername: previousUsername,
+          );
+        }
+      }
+      await _usersCollection.doc(uid).set(data, SetOptions(merge: true));
     } catch (e) {
       debugPrint('Error saving user profile: $e');
       rethrow;
